@@ -1,76 +1,186 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.ComponentModel;
-using System.Data;
 using System.Drawing;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
-using System.Windows.Forms;
 using System.IO;
-using System.Windows.Forms.VisualStyles;
+using System.Linq;
+using System.Windows.Forms;
 
 namespace VMwareTimeSyncDisabler
 {
     public partial class Form1 : Form
     {
-        public Form1()
+        private readonly string inventoryPath;
+
+        public Form1() : this(VmwareLibrary.DefaultInventoryPath)
         {
+        }
+
+        internal Form1(string inventoryPath)
+        {
+            this.inventoryPath = inventoryPath;
             InitializeComponent();
         }
 
-        private void button1_Click(object sender, EventArgs e)
+        private void Form1_Load(object sender, EventArgs e)
+        {
+            LoadLibrary();
+        }
+
+        private void refreshButton_Click(object sender, EventArgs e)
+        {
+            LoadLibrary();
+        }
+
+        private void vmListView_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            UpdateDisableButton();
+        }
+
+        private void disableButton_Click(object sender, EventArgs e)
+        {
+            DisableTimeSync(SelectedMachines().ToList());
+        }
+
+        private void openFileButton_Click(object sender, EventArgs e)
         {
             if (openFileDialog1.ShowDialog() == DialogResult.OK)
             {
-                // Define the lines to be written
-                List<string> newLines = new List<string>()
-                {
-                    "time.synchronize.continue = \"FALSE\"",
-                    "time.synchronize.restore = \"FALSE\"",
-                    "time.synchronize.resume.disk = \"FALSE\"",
-                    "time.synchronize.shrink = \"FALSE\"",
-                    "time.synchronize.tools.startup = \"FALSE\"",
-                    "time.synchronize.tools.enable = \"FALSE\"",
-                    "time.synchronize.resume.host = \"FALSE\"",
-                };
+                DisableTimeSync(new List<VirtualMachine> { new VirtualMachine(openFileDialog1.FileName) });
+            }
+        }
 
-                // Read existing lines from the file
-                List<string> existingLines = new List<string>();
-                if (File.Exists(openFileDialog1.FileName))
+        private IEnumerable<VirtualMachine> SelectedMachines()
+        {
+            return vmListView.SelectedItems.Cast<ListViewItem>().Select(item => (VirtualMachine)item.Tag);
+        }
+
+        private void UpdateDisableButton()
+        {
+            disableButton.Enabled = SelectedMachines()
+                .Any(vm => vm.State == TimeSyncState.Enabled || vm.State == TimeSyncState.EventsOnly);
+        }
+
+        private void LoadLibrary()
+        {
+            List<VirtualMachine> machines = new List<VirtualMachine>();
+            string status = null;
+            try
+            {
+                machines = VmwareLibrary.Load(inventoryPath);
+                if (machines.Count == 0)
                 {
-                    existingLines = File.ReadAllLines(openFileDialog1.FileName).ToList();
+                    status = "There are no VMs in VMware's library. You can still open a .vmx file.";
                 }
+            }
+            catch (Exception ex) when (ex is FileNotFoundException || ex is DirectoryNotFoundException)
+            {
+                status = "VMware's library wasn't found. You can still open a .vmx file.";
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                status = "Couldn't read VMware's library: " + ex.Message;
+            }
 
-                // Append new lines that are not already in the file
-                List<string> addedLines = new List<string>();
-                foreach (string line in newLines)
-                {
-                    if (!existingLines.Contains(line))
+            HashSet<string> selectedPaths = new HashSet<string>(
+                SelectedMachines().Select(vm => vm.VmxPath), StringComparer.OrdinalIgnoreCase);
+
+            vmListView.BeginUpdate();
+            vmListView.Items.Clear();
+            foreach (VirtualMachine vm in machines)
+            {
+                ListViewItem item = CreateItem(vm);
+                item.Selected = selectedPaths.Contains(vm.VmxPath);
+                vmListView.Items.Add(item);
+            }
+            vmListView.EndUpdate();
+
+            statusLabel.Text = status ?? string.Format("Time sync is fully disabled in {0} of {1} VMs",
+                machines.Count(vm => vm.State == TimeSyncState.Disabled), machines.Count);
+            UpdateDisableButton();
+        }
+
+        private static ListViewItem CreateItem(VirtualMachine vm)
+        {
+            string state;
+            string toolTip;
+            Color color;
+            switch (vm.State)
+            {
+                case TimeSyncState.Disabled:
+                    state = "Disabled";
+                    toolTip = "VMware never syncs this VM's clock";
+                    color = Color.Green;
+                    break;
+                case TimeSyncState.EventsOnly:
+                    state = "On some events";
+                    toolTip = "No periodic sync, but the clock is still synced on:";
+                    color = Color.DarkOrange;
+                    break;
+                case TimeSyncState.Enabled:
+                    state = "Enabled";
+                    toolTip = "The clock is synced periodically";
+                    if (vm.ActiveSyncEvents.Count > 0)
                     {
-                        existingLines.Add(line);
-                        addedLines.Add(line);
+                        toolTip += ", and on:";
                     }
-                }
+                    color = Color.Firebrick;
+                    break;
+                default:
+                    state = "Unknown";
+                    toolTip = vm.Problem;
+                    color = SystemColors.GrayText;
+                    break;
+            }
 
-                // Write updated lines to the file
-                using (StreamWriter stream = new StreamWriter(openFileDialog1.FileName))
-                {
-                    foreach (string line in existingLines)
-                    {
-                        stream.WriteLine(line);
-                    }
-                }
+            if (vm.State != TimeSyncState.Unknown)
+            {
+                toolTip += string.Concat(vm.ActiveSyncEvents.Select(syncEvent => "\n  - " + syncEvent));
+            }
 
-                // Show message box if lines were added
-                if (addedLines.Count > 0)
+            ListViewItem item = new ListViewItem(vm.Name)
+            {
+                Tag = vm,
+                ToolTipText = toolTip,
+                UseItemStyleForSubItems = false,
+            };
+            item.SubItems.Add(state).ForeColor = color;
+            item.SubItems.Add(vm.Problem ?? (vm.IsInUse ? "Open in VMware" : ""));
+            item.SubItems.Add(vm.VmxPath);
+            return item;
+        }
+
+        private void DisableTimeSync(List<VirtualMachine> machines)
+        {
+            List<string> disabled = new List<string>();
+            List<string> alreadyDisabled = new List<string>();
+            List<string> failed = new List<string>();
+            foreach (VirtualMachine vm in machines)
+            {
+                try
                 {
-                    MessageBox.Show("Time sync disabled succesfully");
+                    (vm.DisableTimeSync() ? disabled : alreadyDisabled).Add(vm.Name);
                 }
-                else
+                catch (Exception ex) when (ex is InvalidOperationException || ex is IOException || ex is UnauthorizedAccessException)
                 {
-                    MessageBox.Show("Time sync was already disabled for this file");
+                    failed.Add(vm.Name + " (" + ex.Message + ")");
                 }
+            }
+
+            LoadLibrary();
+
+            List<string> message = new List<string>();
+            AddSection(message, "Time sync disabled successfully:", disabled);
+            AddSection(message, "Time sync was already disabled:", alreadyDisabled);
+            AddSection(message, "Couldn't disable time sync:", failed);
+            MessageBox.Show(this, string.Join("\n\n", message), Text, MessageBoxButtons.OK,
+                failed.Count > 0 ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+        }
+
+        private static void AddSection(List<string> message, string title, List<string> names)
+        {
+            if (names.Count > 0)
+            {
+                message.Add(title + string.Concat(names.Select(name => "\n  - " + name)));
             }
         }
     }
