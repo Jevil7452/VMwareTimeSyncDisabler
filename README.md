@@ -22,3 +22,6 @@ time.synchronize.tools.enable = "FALSE"
 time.synchronize.resume.host = "FALSE"
 ```
 The state shown is the one in the .VMX file. The guest OS can still sync the time in other ways.
+
+## License
+[0BSD](LICENSE)
